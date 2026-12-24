@@ -136,5 +136,14 @@ fn streams_matching_lists_across_decode_batches() -> crate::Result<()> {
     ))?;
     assert_eq!(bitset.len(), 2);
     assert!(bitset.contains(0) && bitset.contains(2));
+    // A broad block selector must still apply the byte predicate on every key.
+    let filtered = futures::executor::block_on(reader.create_bitset_for_matching_terms(
+        Regex::new(".*").unwrap(),
+        Some(|term: &[u8]| term.starts_with(b"match") || term == b"z"),
+        3,
+        |task| run_on(&executor, task),
+    ))?;
+    assert_eq!(filtered.len(), 2);
+    assert!(filtered.contains(0) && filtered.contains(2));
     Ok(())
 }

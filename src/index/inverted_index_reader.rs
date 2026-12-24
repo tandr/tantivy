@@ -581,10 +581,38 @@ impl InvertedIndexReader {
         E: Fn(Box<dyn FnOnce() -> io::Result<()> + Send>) -> F,
         F: std::future::Future<Output = io::Result<()>>,
     {
+        self.create_bitset_for_matching_terms(
+            automaton,
+            None::<fn(&[u8]) -> bool>,
+            max_doc,
+            executor,
+        )
+        .await
+    }
+
+    /// Like [`Self::create_bitset_for_automaton`], with an optional faster byte predicate.
+    ///
+    /// The automaton still selects dictionary blocks and must accept every key matched
+    /// by the predicate. The predicate sees entire keys, including any encoded field path.
+    /// It replaces automaton traversal within each selected block.
+    pub async fn create_bitset_for_matching_terms<A, M, E, F>(
+        &self,
+        automaton: A,
+        matcher: Option<M>,
+        max_doc: u32,
+        executor: E,
+    ) -> io::Result<BitSet>
+    where
+        A: Automaton + Send + 'static,
+        A::State: Clone + Send + 'static,
+        M: Fn(&[u8]) -> bool + Send + 'static,
+        E: Fn(Box<dyn FnOnce() -> io::Result<()> + Send>) -> F,
+        F: std::future::Future<Output = io::Result<()>>,
+    {
         const TARGET_BYTES_PER_CPU_TASK: usize = 1024 * 1024;
         let executor = &CallbackExecutor(executor);
         let termdict = self.termdict.clone();
-        let (mut automaton, (byte_ranges, first_ordinals), mut bitset) = executor
+        let (automaton, (byte_ranges, first_ordinals), mut bitset) = executor
             .spawn_blocking(move || {
                 let candidate_blocks = termdict.candidate_block_ranges(&automaton);
                 let bitset = BitSet::with_max_value(max_doc);
@@ -595,21 +623,43 @@ impl InvertedIndexReader {
             return Ok(bitset);
         }
         let mut dictionary_blocks = self.termdict.stream_blocks(byte_ranges, first_ordinals);
-        let flush_batch = |batch, automaton: A, mut postinglist_metadata: PostingListMetadata| async move {
-            let mut terms = self
-                .termdict
-                .search(automaton)
-                .without_keys()
-                .into_stream_from_delta_reader(sstable::DeltaReader::from_multiple_blocks(batch))?;
-            executor
-                .spawn_blocking(move || {
-                    while let Some(info) = terms.next_without_key() {
-                        postinglist_metadata.push(info);
-                    }
-                    (terms.into_automaton(), postinglist_metadata)
-                })
-                .await
-        };
+        let mut filter = (automaton, matcher);
+        let flush_batch =
+            |batch,
+             (automaton, matcher): (A, Option<M>),
+             mut postinglist_metadata: PostingListMetadata| async move {
+                let mut reader = sstable::DeltaReader::from_multiple_blocks(batch);
+                if let Some(matches) = matcher {
+                    return executor
+                        .spawn_blocking(move || {
+                            // All blocks start with a complete key. Reuse one buffer for their
+                            // prefix-compressed keys, including across non-adjacent blocks.
+                            let mut key = Vec::new();
+                            while reader.advance()? {
+                                key.truncate(reader.common_prefix_len());
+                                key.extend_from_slice(reader.suffix());
+                                if matches(&key) {
+                                    postinglist_metadata.push(reader.value());
+                                }
+                            }
+                            Ok(((automaton, Some(matches)), postinglist_metadata))
+                        })
+                        .await?;
+                }
+                let mut terms = self
+                    .termdict
+                    .search(automaton)
+                    .without_keys()
+                    .into_stream_from_delta_reader(reader)?;
+                executor
+                    .spawn_blocking(move || {
+                        while let Some(info) = terms.next_without_key() {
+                            postinglist_metadata.push(info);
+                        }
+                        ((terms.into_automaton(), None), postinglist_metadata)
+                    })
+                    .await
+            };
         let mut postinglist_metadata = PostingListMetadata::default();
         let mut batch = Vec::new();
         let mut batch_bytes = 0;
@@ -619,15 +669,15 @@ impl InvertedIndexReader {
             batch_bytes += block.0.len();
             batch.push(block);
             if batch_bytes >= TARGET_BYTES_PER_CPU_TASK {
-                (automaton, postinglist_metadata) =
-                    flush_batch(batch, automaton, postinglist_metadata).await?;
+                (filter, postinglist_metadata) =
+                    flush_batch(batch, filter, postinglist_metadata).await?;
                 batch = Vec::new();
                 batch_bytes = 0;
             }
         }
         drop(dictionary_blocks);
         if !batch.is_empty() {
-            (_, postinglist_metadata) = flush_batch(batch, automaton, postinglist_metadata).await?;
+            (_, postinglist_metadata) = flush_batch(batch, filter, postinglist_metadata).await?;
         }
         let ranges_and_doc_freqs = postinglist_metadata.into_ranges_and_doc_freqs();
         let posting_ranges = ranges_and_doc_freqs.clone().map(|(range, _)| range);
