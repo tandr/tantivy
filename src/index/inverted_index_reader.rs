@@ -609,16 +609,45 @@ impl InvertedIndexReader {
         E: Fn(Box<dyn FnOnce() -> io::Result<()> + Send>) -> F,
         F: std::future::Future<Output = io::Result<()>>,
     {
+        self.create_bitset_for_matching_terms_with_blocks(
+            automaton, matcher, None, max_doc, executor,
+        )
+        .await
+    }
+
+    /// Like [`Self::create_bitset_for_matching_terms`], with optional SSTable block IDs.
+    ///
+    /// A selection consists of the dictionary's total block count and a sorted, unique list
+    /// of physical block IDs. The caller must include every block that can match.
+    pub async fn create_bitset_for_matching_terms_with_blocks<A, M, E, F>(
+        &self,
+        automaton: A,
+        matcher: Option<M>,
+        blocks: Option<(usize, Vec<u32>)>,
+        max_doc: u32,
+        executor: E,
+    ) -> io::Result<BitSet>
+    where
+        A: Automaton + Send + 'static,
+        A::State: Clone + Send + 'static,
+        M: Fn(&[u8]) -> bool + Send + 'static,
+        E: Fn(Box<dyn FnOnce() -> io::Result<()> + Send>) -> F,
+        F: std::future::Future<Output = io::Result<()>>,
+    {
         const TARGET_BYTES_PER_CPU_TASK: usize = 1024 * 1024;
         let executor = &CallbackExecutor(executor);
         let termdict = self.termdict.clone();
         let (automaton, (byte_ranges, first_ordinals), mut bitset) = executor
-            .spawn_blocking(move || {
-                let candidate_blocks = termdict.candidate_block_ranges(&automaton);
+            .spawn_blocking(move || -> io::Result<_> {
+                let candidate_blocks = if let Some((block_count, ids)) = blocks {
+                    termdict.block_ranges_by_id(block_count, &ids)?
+                } else {
+                    termdict.candidate_block_ranges(&automaton)
+                };
                 let bitset = BitSet::with_max_value(max_doc);
-                (automaton, candidate_blocks, bitset)
+                Ok((automaton, candidate_blocks, bitset))
             })
-            .await?;
+            .await??;
         if byte_ranges.is_empty() {
             return Ok(bitset);
         }

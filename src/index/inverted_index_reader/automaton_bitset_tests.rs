@@ -145,5 +145,29 @@ fn streams_matching_lists_across_decode_batches() -> crate::Result<()> {
     ))?;
     assert_eq!(filtered.len(), 2);
     assert!(filtered.contains(0) && filtered.contains(2));
+    let block_count = reader.termdict.num_blocks();
+    assert!(block_count > 2);
+    let filtered =
+        futures::executor::block_on(reader.create_bitset_for_matching_terms_with_blocks(
+            Regex::new(".*").unwrap(),
+            Some(|term: &[u8]| term == b"match00000" || term == b"z"),
+            Some((block_count, vec![0, (block_count - 1) as u32])),
+            3,
+            |task| run_on(&executor, task),
+        ))?;
+    assert_eq!(filtered.len(), 2);
+    assert!(filtered.contains(0) && filtered.contains(2));
+    assert!(reader
+        .termdict
+        .block_ranges_by_id(block_count - 1, &[0])
+        .is_err());
+    assert!(reader
+        .termdict
+        .block_ranges_by_id(block_count, &[1, 0])
+        .is_err());
+    assert!(reader
+        .termdict
+        .block_ranges_by_id(block_count, &[block_count as u32])
+        .is_err());
     Ok(())
 }

@@ -40,6 +40,10 @@ impl SSTableIndexV3 {
         self.block_addr_store.get(block_id)
     }
 
+    pub(crate) fn num_blocks(&self) -> usize {
+        self.fst_index.len()
+    }
+
     /// Get the block id of the block that would contain `key`.
     ///
     /// Returns None if `key` is lexicographically after the last key recorded.

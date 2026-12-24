@@ -171,6 +171,49 @@ impl TermDictionary {
             .unzip()
     }
 
+    /// Number of SSTable blocks containing terms.
+    #[cfg(feature = "quickwit")]
+    pub fn num_blocks(&self) -> usize {
+        if self.num_terms() == 0 {
+            0
+        } else {
+            self.0.sstable_index.num_blocks()
+        }
+    }
+
+    #[cfg(feature = "quickwit")]
+    pub(crate) fn block_ranges_by_id(
+        &self,
+        block_count: usize,
+        block_ids: &[u32],
+    ) -> io::Result<(Vec<std::ops::Range<usize>>, Vec<TermOrdinal>)> {
+        if self.num_blocks() != block_count
+            || block_ids.windows(2).any(|pair| pair[0] >= pair[1])
+            || block_ids
+                .last()
+                .is_some_and(|&id| id as usize >= block_count)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid dictionary block selection",
+            ));
+        }
+        let mut ranges = Vec::with_capacity(block_ids.len());
+        let mut ordinals = Vec::with_capacity(block_ids.len());
+        for &id in block_ids {
+            let block = self
+                .0
+                .sstable_index
+                .indexed_block(id as usize)
+                .ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidData, "missing dictionary block")
+                })?;
+            ranges.push(block.byte_range);
+            ordinals.push(block.first_ordinal);
+        }
+        Ok((ranges, ordinals))
+    }
+
     /// Streams the bytes of the requested dictionary blocks paired with their first term ordinal.
     #[cfg(feature = "quickwit")]
     pub(crate) fn stream_blocks(

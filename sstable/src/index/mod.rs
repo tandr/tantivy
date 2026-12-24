@@ -59,6 +59,23 @@ impl SSTableIndex {
         }
     }
 
+    /// Number of entries, including the implicit entry for an unindexed table.
+    pub fn num_blocks(&self) -> usize {
+        match self {
+            SSTableIndex::V2(index) => index.blocks.len(),
+            SSTableIndex::V3(index) => index.num_blocks(),
+            SSTableIndex::V3Empty(_) => 1,
+        }
+    }
+
+    /// Get the address of an in-range physical block.
+    pub fn indexed_block(&self, block_id: usize) -> Option<BlockAddr> {
+        if block_id >= self.num_blocks() {
+            return None;
+        }
+        self.get_block(block_id as u64)
+    }
+
     /// Get the block id of the block that would contain `key`.
     ///
     /// Returns None if `key` is lexicographically after the last key recorded.
