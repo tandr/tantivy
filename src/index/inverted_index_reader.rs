@@ -618,7 +618,8 @@ impl InvertedIndexReader {
     /// Like [`Self::create_bitset_for_matching_terms`], with optional SSTable block IDs.
     ///
     /// A selection consists of the dictionary's total block count and a sorted, unique list
-    /// of physical block IDs. The caller must include every block that can match.
+    /// of physical block IDs. The caller must include every block that can match. Ranges
+    /// that the automaton cannot match are removed before requesting dictionary data.
     pub async fn create_bitset_for_matching_terms_with_blocks<A, M, E, F>(
         &self,
         automaton: A,
@@ -640,7 +641,7 @@ impl InvertedIndexReader {
         let (automaton, (byte_ranges, first_ordinals), mut bitset) = executor
             .spawn_blocking(move || -> io::Result<_> {
                 let candidate_blocks = if let Some((block_count, ids)) = blocks {
-                    termdict.block_ranges_by_id(block_count, &ids)?
+                    termdict.block_ranges_by_id(block_count, ids, &automaton)?
                 } else {
                     termdict.candidate_block_ranges(&automaton)
                 };

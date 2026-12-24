@@ -77,6 +77,28 @@ impl SSTableIndexV3 {
         (block_addr, location)
     }
 
+    pub(crate) fn retain_blocks_matching_automaton(
+        &self,
+        block_ids: &mut Vec<u32>,
+        automaton: &impl Automaton,
+    ) -> io::Result<()> {
+        let fst = self.fst_index.as_fst();
+        // A sparse selection needs at most two seeks per ID. With at least one
+        // candidate for every two blocks, prefer one automaton-guided traversal.
+        if block_ids.len() >= self.num_blocks().div_ceil(2) {
+            let mut eligible = matching_block_ids(fst, automaton).into_iter().peekable();
+            block_ids.retain(|&id| {
+                let id = u64::from(id);
+                while eligible.peek().is_some_and(|&next| next < id) {
+                    eligible.next();
+                }
+                eligible.peek() == Some(&id)
+            });
+            return Ok(());
+        }
+        retain_sparse_matches(fst, block_ids, automaton)
+    }
+
     /// Iterate blocks that can match `automaton`.
     ///
     /// The block-index FST maps each block's upper-bound key to its `block_id`, so finding
@@ -95,6 +117,68 @@ impl SSTableIndexV3 {
         matching_block_ids(self.fst_index.as_fst(), automaton)
             .into_iter()
             .map(|block_id| (block_id, self.block_addr_store.get(block_id).unwrap()))
+    }
+}
+
+fn retain_sparse_matches(
+    fst: &Fst<OwnedBytes>,
+    block_ids: &mut Vec<u32>,
+    automaton: &impl Automaton,
+) -> io::Result<()> {
+    let mut lower = Vec::new();
+    let mut upper = Vec::new();
+    let mut previous = None;
+    let mut matching = 0;
+    for index in 0..block_ids.len() {
+        let id = u64::from(block_ids[index]);
+        if let Some(lower_id) = id.checked_sub(1) {
+            if previous == Some(lower_id) {
+                std::mem::swap(&mut lower, &mut upper);
+            } else {
+                block_upper_bound(fst, lower_id, &mut lower)?;
+            }
+        }
+        block_upper_bound(fst, id, &mut upper)?;
+        if can_block_match_automaton((id != 0).then_some(lower.as_slice()), &upper, automaton) {
+            block_ids[matching] = id as u32;
+            matching += 1;
+        }
+        previous = Some(id);
+    }
+    block_ids.truncate(matching);
+    Ok(())
+}
+
+/// Seeks to a block's upper key in the index FST using monotonic block IDs.
+/// MapBuilder pushes the minimum remaining output to each transition, so
+/// the cumulative transition output is the smallest block ID below that arc.
+fn block_upper_bound(fst: &Fst<OwnedBytes>, block_id: u64, key: &mut Vec<u8>) -> io::Result<()> {
+    key.clear();
+    let mut node = fst.root();
+    let mut output = Output::zero();
+    loop {
+        if node.is_final() && output.cat(node.final_output()).value() == block_id {
+            return Ok(());
+        }
+        let (mut low, mut high) = (0, node.len());
+        while low < high {
+            let mid = low + (high - low) / 2;
+            if output.cat(node.transition(mid).out).value() <= block_id {
+                low = mid + 1;
+            } else {
+                high = mid;
+            }
+        }
+        let index = low.checked_sub(1).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "missing dictionary block upper bound",
+            )
+        })?;
+        let transition = node.transition(index);
+        key.push(transition.inp);
+        output = output.cat(transition.out);
+        node = fst.node(transition.addr);
     }
 }
 
@@ -920,6 +1004,15 @@ mod tests {
                     prev = Some(key.to_vec());
                 }
                 assert_eq!(index.get_block_for_automaton(automaton).collect::<Vec<_>>(), expected);
+                for stride in [1, 3, 7] {
+                    let mut selected: Vec<_> = (0..index.num_blocks() as u32).step_by(stride).collect();
+                    let expected_ids: Vec<_> = expected.iter()
+                        .map(|(id, _)| *id as u32)
+                        .filter(|id| selected.binary_search(id).is_ok())
+                        .collect();
+                    index.retain_blocks_matching_automaton(&mut selected, automaton).unwrap();
+                    assert_eq!(selected, expected_ids);
+                }
             }
 
             assert_matches(&index, &EqBuffer(pat.clone()));

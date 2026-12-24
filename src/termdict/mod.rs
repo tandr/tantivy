@@ -185,7 +185,8 @@ impl TermDictionary {
     pub(crate) fn block_ranges_by_id(
         &self,
         block_count: usize,
-        block_ids: &[u32],
+        mut block_ids: Vec<u32>,
+        automaton: &impl Automaton,
     ) -> io::Result<(Vec<std::ops::Range<usize>>, Vec<TermOrdinal>)> {
         if self.num_blocks() != block_count
             || block_ids.windows(2).any(|pair| pair[0] >= pair[1])
@@ -198,9 +199,12 @@ impl TermDictionary {
                 "invalid dictionary block selection",
             ));
         }
+        self.0
+            .sstable_index
+            .retain_blocks_matching_automaton(&mut block_ids, automaton)?;
         let mut ranges = Vec::with_capacity(block_ids.len());
         let mut ordinals = Vec::with_capacity(block_ids.len());
-        for &id in block_ids {
+        for id in block_ids {
             let block = self
                 .0
                 .sstable_index

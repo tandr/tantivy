@@ -84,6 +84,20 @@ impl SSTableIndex {
         (block_addr, location as u64)
     }
 
+    pub(crate) fn retain_blocks_matching_automaton(
+        &self,
+        block_ids: &mut Vec<u32>,
+        automaton: &impl Automaton,
+    ) {
+        block_ids.retain(|&id| {
+            let id = id as usize;
+            let lower = id
+                .checked_sub(1)
+                .map(|prev| self.blocks[prev].last_key_or_greater.as_slice());
+            can_block_match_automaton(lower, &self.blocks[id].last_key_or_greater, automaton)
+        });
+    }
+
     pub(crate) fn get_block_for_automaton<'a>(
         &'a self,
         automaton: &'a impl Automaton,

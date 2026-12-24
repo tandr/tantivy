@@ -123,6 +123,26 @@ impl SSTableIndex {
         }
     }
 
+    /// Retains the supplied sorted, unique, in-range block IDs whose key ranges may
+    /// contain a match. No block addresses are decoded during the intersection.
+    pub fn retain_blocks_matching_automaton(
+        &self,
+        block_ids: &mut Vec<u32>,
+        automaton: &impl Automaton,
+    ) -> io::Result<()> {
+        let start = automaton.start();
+        if !automaton.can_match(&start) {
+            block_ids.clear();
+        } else if !block_ids.is_empty() && !automaton.will_always_match(&start) {
+            match self {
+                Self::V2(index) => index.retain_blocks_matching_automaton(block_ids, automaton),
+                Self::V3(index) => index.retain_blocks_matching_automaton(block_ids, automaton)?,
+                Self::V3Empty(_) => (),
+            }
+        }
+        Ok(())
+    }
+
     pub fn get_block_for_automaton<'a>(
         &'a self,
         automaton: &'a impl Automaton,

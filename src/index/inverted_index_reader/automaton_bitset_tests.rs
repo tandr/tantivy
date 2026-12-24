@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use common::HasLen;
 use futures_util::stream::{self, BoxStream, StreamExt};
-use tantivy_fst::Regex;
+use tantivy_fst::{automaton::AlwaysMatch, Regex};
 
 use super::InvertedIndexReader;
 use crate::directory::{FileHandle, FileSlice, OwnedBytes};
@@ -159,15 +159,90 @@ fn streams_matching_lists_across_decode_batches() -> crate::Result<()> {
     assert!(filtered.contains(0) && filtered.contains(2));
     assert!(reader
         .termdict
-        .block_ranges_by_id(block_count - 1, &[0])
+        .block_ranges_by_id(block_count - 1, vec![0], &AlwaysMatch)
         .is_err());
     assert!(reader
         .termdict
-        .block_ranges_by_id(block_count, &[1, 0])
+        .block_ranges_by_id(block_count, vec![1, 0], &AlwaysMatch)
         .is_err());
     assert!(reader
         .termdict
-        .block_ranges_by_id(block_count, &[block_count as u32])
+        .block_ranges_by_id(block_count, vec![block_count as u32], &AlwaysMatch)
         .is_err());
+    Ok(())
+}
+
+#[test]
+fn selected_dictionary_blocks_keep_json_path_pruning() -> crate::Result<()> {
+    let mut schema = Schema::builder();
+    let field = schema.add_text_field("field", STRING);
+    let index = Index::create_in_ram(schema.build());
+    let mut writer = index.writer_with_num_threads(1, 24_000_000)?;
+    // STRING retains the same encoded path, NUL separator and type-byte layout
+    // used by JSON. Unrelated paths contain the same matching text.
+    // Vary the bytes before the padding so prefix compression cannot place all
+    // unrelated terms in a single block.
+    let padding = "0123456789abcdef".repeat(16);
+    for (path, num_terms) in [("a", 512), ("target", 3), ("z", 512)] {
+        let mut doc = TantivyDocument::default();
+        for suffix in 0..num_terms {
+            doc.add_text(field, format!("{path}\0sneedle{suffix:05}-{padding}"));
+        }
+        writer.add_document(doc)?;
+    }
+    writer.commit()?;
+
+    let searcher = index.reader()?.searcher();
+    let segment = searcher.segment_reader(0);
+    let reader = segment.inverted_index(field)?;
+    let dictionary = reader.terms();
+    let block_count = dictionary.num_blocks();
+    let all: Vec<u32> = (0..block_count as u32).collect();
+    let all_ranges = dictionary.block_ranges_by_id(block_count, all.clone(), &AlwaysMatch)?;
+    let regex = || Regex::new(r"target\x00s.*needle.*").unwrap();
+    let exact = dictionary.candidate_block_ranges(&regex());
+    assert!(
+        !exact.0.is_empty(),
+        "fixture must include a target-path block"
+    );
+    let unrelated = all_ranges
+        .1
+        .iter()
+        .position(|ord| exact.1.binary_search(ord).is_err())
+        .expect("fixture must include a block outside the target path");
+    let mut sparse: Vec<_> = exact
+        .1
+        .iter()
+        .map(|ord| all_ranges.1.binary_search(ord).unwrap() as u32)
+        .collect();
+    sparse.push(unrelated as u32);
+    sparse.sort_unstable();
+    let executor = Executor::single_thread();
+    let unpruned = futures::executor::block_on(reader.create_bitset_for_automaton(
+        regex(),
+        segment.max_doc(),
+        |task| run_on(&executor, task),
+    ))?;
+    assert_eq!(unpruned.len(), 1);
+    assert!(unpruned.contains(1));
+
+    for selected in [sparse, all] {
+        let ranges = dictionary.block_ranges_by_id(block_count, selected.clone(), &regex())?;
+        assert_eq!(ranges, exact);
+        assert!(!ranges.0.contains(&all_ranges.0[unrelated]));
+
+        let pruned =
+            futures::executor::block_on(reader.create_bitset_for_matching_terms_with_blocks(
+                regex(),
+                Some(|key: &[u8]| {
+                    key.starts_with(b"target\0s") && key.windows(6).any(|w| w == b"needle")
+                }),
+                Some((block_count, selected)),
+                segment.max_doc(),
+                |task| run_on(&executor, task),
+            ))?;
+        assert_eq!(pruned.len(), 1);
+        assert!(pruned.contains(1));
+    }
     Ok(())
 }
