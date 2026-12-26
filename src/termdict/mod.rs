@@ -181,6 +181,15 @@ impl TermDictionary {
         }
     }
 
+    /// Returns the first term ordinal of a physical dictionary block.
+    #[cfg(feature = "quickwit")]
+    pub fn block_first_ordinal(&self, block_id: usize) -> Option<TermOrdinal> {
+        (block_id < self.num_blocks())
+            .then(|| self.0.sstable_index.indexed_block(block_id))
+            .flatten()
+            .map(|block| block.first_ordinal)
+    }
+
     #[cfg(feature = "quickwit")]
     pub(crate) fn block_ranges_by_id(
         &self,
