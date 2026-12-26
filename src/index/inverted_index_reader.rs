@@ -8,7 +8,7 @@ mod automaton_bitset_tests;
 use common::json_path_writer::JSON_END_OF_PATH;
 use common::{BinarySerializable, ByteCount};
 #[cfg(feature = "quickwit")]
-use common::{BitSet, OwnedBytes, VInt};
+use common::{BitSet, HasLen, OwnedBytes, VInt};
 #[cfg(feature = "quickwit")]
 use futures_util::{FutureExt, StreamExt, TryStreamExt};
 #[cfg(feature = "quickwit")]
@@ -429,23 +429,12 @@ impl InvertedIndexReader {
     ///
     /// returns a boolean, whether the term was found in the dictionary
     pub async fn warm_postings(&self, term: &Term, with_positions: bool) -> io::Result<bool> {
-        let term_info_opt: Option<TermInfo> = self.get_term_info_async(term).await?;
-        if let Some(term_info) = term_info_opt {
-            let postings = self
-                .postings_file_slice
-                .read_bytes_slice_async(term_info.postings_range.clone());
-            if with_positions {
-                let positions = self
-                    .positions_file_slice
-                    .read_bytes_slice_async(term_info.positions_range.clone());
-                futures_util::future::try_join(postings, positions).await?;
-            } else {
-                postings.await?;
-            }
-            Ok(true)
-        } else {
-            Ok(false)
-        }
+        let Some(term_info) = self.get_term_info_async(term).await? else {
+            return Ok(false);
+        };
+        self.warm_postings_from_term_infos(&term_info, &term_info, with_positions)
+            .await?;
+        Ok(true)
     }
 
     /// Warmup a block postings given a range of `Term`s.
@@ -467,16 +456,54 @@ impl InvertedIndexReader {
             return Ok(false);
         };
 
-        let last_terminfo = term_info.last().unwrap_or_else(|| first_terminfo.clone());
+        let last_terminfo = term_info.last();
+        self.warm_postings_from_term_infos(
+            &first_terminfo,
+            last_terminfo.as_ref().unwrap_or(&first_terminfo),
+            with_positions,
+        )
+        .await?;
+        Ok(true)
+    }
 
-        let postings_range = first_terminfo.postings_range.start..last_terminfo.postings_range.end;
-        let positions_range =
-            first_terminfo.positions_range.start..last_terminfo.positions_range.end;
-
+    /// Warms a contiguous range of postings using already resolved dictionary entries.
+    ///
+    /// The first and last entries must come from this reader and be in dictionary order.
+    /// The byte ranges are checked before any reads; the dictionary is not consulted.
+    pub async fn warm_postings_from_term_infos(
+        &self,
+        first: &TermInfo,
+        last: &TermInfo,
+        with_positions: bool,
+    ) -> io::Result<()> {
+        let checked_range = |file: &FileSlice, first: &Range<usize>, last: &Range<usize>| {
+            if first.start > first.end
+                || last.start > last.end
+                || first.start > last.start
+                || first.end > last.end
+                || last.end > file.len()
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "invalid postings extent",
+                ));
+            }
+            Ok(first.start..last.end)
+        };
+        let postings_range = checked_range(
+            &self.postings_file_slice,
+            &first.postings_range,
+            &last.postings_range,
+        )?;
         let postings = self
             .postings_file_slice
             .read_bytes_slice_async(postings_range);
         if with_positions {
+            let positions_range = checked_range(
+                &self.positions_file_slice,
+                &first.positions_range,
+                &last.positions_range,
+            )?;
             let positions = self
                 .positions_file_slice
                 .read_bytes_slice_async(positions_range);
@@ -484,7 +511,7 @@ impl InvertedIndexReader {
         } else {
             postings.await?;
         }
-        Ok(true)
+        Ok(())
     }
 
     async fn download_posting_ranges(
@@ -777,4 +804,44 @@ impl InvertedIndexReader {
             .map(|term_info| term_info.doc_freq)
             .unwrap_or(0u32))
     }
+}
+
+#[cfg(all(test, feature = "quickwit"))]
+#[test]
+fn warms_known_postings_without_a_dictionary_lookup() -> io::Result<()> {
+    let reader = InvertedIndexReader::new(
+        TermDictionary::empty(),
+        FileSlice::from(vec![0u8; 32]),
+        FileSlice::from(vec![0u8; 16]),
+        IndexRecordOption::WithFreqsAndPositions,
+    )?;
+    let first = TermInfo {
+        postings_range: 1..3,
+        positions_range: 0..2,
+        ..Default::default()
+    };
+    let mut last = TermInfo {
+        postings_range: 13..24,
+        positions_range: 8..16,
+        ..Default::default()
+    };
+
+    futures::executor::block_on(async {
+        let missing = Term::from_field_text(crate::schema::Field::from_field_id(0), "missing");
+        assert!(
+            !reader
+                .warm_postings_range(missing.clone()..=missing, None, true)
+                .await?
+        );
+        reader
+            .warm_postings_from_term_infos(&first, &last, true)
+            .await?;
+        last.postings_range.end += 1;
+        let error = reader
+            .warm_postings_from_term_infos(&first, &last, false)
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        Ok(())
+    })
 }
