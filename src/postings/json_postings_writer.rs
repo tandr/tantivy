@@ -1,15 +1,13 @@
 use std::io;
 
 use common::json_path_writer::JSON_END_OF_PATH;
-use stacker::Addr;
 
 use crate::indexer::doc_id_mapping::DocIdMapping;
 use crate::indexer::indexing_term::IndexingTerm;
-use crate::indexer::path_to_unordered_id::OrderedPathId;
-use crate::postings::postings_writer::SpecializedPostingsWriter;
+use crate::postings::postings_writer::{SpecializedPostingsWriter, TermOffset};
 use crate::postings::recorder::{BufferLender, DocIdRecorder, Recorder};
 use crate::postings::{FieldSerializer, IndexingContext, IndexingPosition, PostingsWriter};
-use crate::schema::{Field, Type};
+use crate::schema::Type;
 use crate::tokenizer::TokenStream;
 use crate::DocId;
 
@@ -61,7 +59,7 @@ impl<Rec: Recorder> PostingsWriter for JsonPostingsWriter<Rec> {
     /// The actual serialization format is handled by the `PostingsSerializer`.
     fn serialize(
         &self,
-        ordered_term_addrs: &[(Field, OrderedPathId, &[u8], Addr)],
+        ordered_term_addrs: &[TermOffset<'_>],
         ordered_id_to_path: &[&str],
         doc_id_map: Option<&DocIdMapping>,
         ctx: &IndexingContext,
@@ -71,12 +69,14 @@ impl<Rec: Recorder> PostingsWriter for JsonPostingsWriter<Rec> {
         let mut buffer_lender = BufferLender::default();
         let mut prev_term_id = u32::MAX;
         let mut term_path_len = 0; // this will be set in the first iteration
-        for (_field, path_id, term, addr) in ordered_term_addrs {
-            if prev_term_id != path_id.path_id() {
+        for offset in ordered_term_addrs {
+            let path_id = offset.path_id();
+            let term = offset.term;
+            if prev_term_id != path_id {
                 term_buffer.clear();
-                term_buffer.append_json_path(ordered_id_to_path[path_id.path_id() as usize]);
+                term_buffer.append_json_path(ordered_id_to_path[path_id as usize]);
                 term_path_len = term_buffer.len();
-                prev_term_id = path_id.path_id();
+                prev_term_id = path_id;
             }
             term_buffer.truncate(term_path_len);
             term_buffer.append_bytes(term);
@@ -85,7 +85,7 @@ impl<Rec: Recorder> PostingsWriter for JsonPostingsWriter<Rec> {
             if typ == Type::Str {
                 SpecializedPostingsWriter::<Rec>::serialize_one_term(
                     term_buffer.as_bytes(),
-                    *addr,
+                    offset.addr,
                     doc_id_map,
                     &mut buffer_lender,
                     ctx,
@@ -94,7 +94,7 @@ impl<Rec: Recorder> PostingsWriter for JsonPostingsWriter<Rec> {
             } else {
                 SpecializedPostingsWriter::<DocIdRecorder>::serialize_one_term(
                     term_buffer.as_bytes(),
-                    *addr,
+                    offset.addr,
                     doc_id_map,
                     &mut buffer_lender,
                     ctx,

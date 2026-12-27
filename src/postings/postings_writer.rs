@@ -1,3 +1,4 @@
+use std::cmp::Ordering;
 use std::io;
 use std::marker::PhantomData;
 use std::ops::Range;
@@ -18,13 +19,51 @@ use crate::DocId;
 
 const POSITION_GAP: u32 = 1;
 
-fn make_field_partition(
-    term_offsets: &[(Field, OrderedPathId, &[u8], Addr)],
-) -> Vec<(Field, Range<usize>)> {
-    let term_offsets_it = term_offsets
-        .iter()
-        .map(|(field, _, _, _)| *field)
-        .enumerate();
+pub(crate) struct TermOffset<'a> {
+    field_and_path: u64,
+    prefix: u32,
+    pub(crate) term: &'a [u8],
+    pub(crate) addr: Addr,
+}
+
+impl<'a> TermOffset<'a> {
+    fn new(field: Field, path: OrderedPathId, term: &'a [u8], addr: Addr) -> Self {
+        let prefix = if let Some(prefix) = term.first_chunk::<4>() {
+            u32::from_be_bytes(*prefix)
+        } else {
+            let mut padded = [0; 4];
+            padded[..term.len()].copy_from_slice(term);
+            u32::from_be_bytes(padded)
+        };
+        Self {
+            field_and_path: (u64::from(field.field_id()) << 32) | u64::from(path.path_id()),
+            prefix,
+            term,
+            addr,
+        }
+    }
+
+    fn field(&self) -> Field {
+        Field::from_field_id((self.field_and_path >> 32) as u32)
+    }
+
+    pub(crate) fn path_id(&self) -> u32 {
+        self.field_and_path as u32
+    }
+
+    #[inline]
+    fn compare(&self, other: &Self) -> Ordering {
+        // Zero padding leaves byte order unchanged whenever prefixes differ.
+        // Equal prefixes still need the full comparison to order short keys.
+        self.field_and_path
+            .cmp(&other.field_and_path)
+            .then_with(|| self.prefix.cmp(&other.prefix))
+            .then_with(|| self.term.cmp(other.term))
+    }
+}
+
+fn make_field_partition(term_offsets: &[TermOffset<'_>]) -> Vec<(Field, Range<usize>)> {
+    let term_offsets_it = term_offsets.iter().map(TermOffset::field).enumerate();
     let mut prev_field_opt = None;
     let mut fields = vec![];
     let mut offsets = vec![];
@@ -58,25 +97,20 @@ pub(crate) fn serialize_postings(
     let unordered_id_to_ordered_id: Vec<OrderedPathId> =
         ctx.path_to_unordered_id.unordered_id_to_ordered_id();
 
-    let mut term_offsets: Vec<(Field, OrderedPathId, &[u8], Addr)> =
-        Vec::with_capacity(ctx.term_index.len());
+    let mut term_offsets = Vec::with_capacity(ctx.term_index.len());
     term_offsets.extend(ctx.term_index.iter().map(|(key, addr)| {
         let field = IndexingTerm::wrap(key).field();
         if schema.get_field_entry(field).field_type().value_type() == Type::Json {
             let byte_range_path = 4..4 + 4;
             let unordered_id = u32::from_be_bytes(key[byte_range_path.clone()].try_into().unwrap());
             let path_id = unordered_id_to_ordered_id[unordered_id as usize];
-            (field, path_id, &key[byte_range_path.end..], addr)
+            TermOffset::new(field, path_id, &key[byte_range_path.end..], addr)
         } else {
-            (field, 0.into(), &key[4..], addr)
+            TermOffset::new(field, 0.into(), &key[4..], addr)
         }
     }));
     // Sort by field, path, and term
-    term_offsets.sort_unstable_by(
-        |(field1, path_id1, bytes1, _), (field2, path_id2, bytes2, _)| {
-            (field1, path_id1, bytes1).cmp(&(field2, path_id2, bytes2))
-        },
-    );
+    term_offsets.sort_unstable_by(TermOffset::compare);
     let ordered_id_to_path = ctx.path_to_unordered_id.ordered_id_to_path();
     let field_offsets = make_field_partition(&term_offsets);
     for (field, byte_offsets) in field_offsets {
@@ -121,7 +155,7 @@ pub(crate) trait PostingsWriter: Send + Sync {
     /// The actual serialization format is handled by the `PostingsSerializer`.
     fn serialize(
         &self,
-        term_addrs: &[(Field, OrderedPathId, &[u8], Addr)],
+        term_addrs: &[TermOffset<'_>],
         ordered_id_to_path: &[&str],
         doc_id_map: Option<&DocIdMapping>,
         ctx: &IndexingContext,
@@ -234,20 +268,72 @@ impl<Rec: Recorder> PostingsWriter for SpecializedPostingsWriter<Rec> {
 
     fn serialize(
         &self,
-        term_addrs: &[(Field, OrderedPathId, &[u8], Addr)],
+        term_addrs: &[TermOffset<'_>],
         _ordered_id_to_path: &[&str],
         doc_id_map: Option<&DocIdMapping>,
         ctx: &IndexingContext,
         serializer: &mut FieldSerializer,
     ) -> io::Result<()> {
         let mut buffer_lender = BufferLender::default();
-        for (_field, _path_id, term, addr) in term_addrs {
-            Self::serialize_one_term(term, *addr, doc_id_map, &mut buffer_lender, ctx, serializer)?;
+        for offset in term_addrs {
+            Self::serialize_one_term(
+                offset.term,
+                offset.addr,
+                doc_id_map,
+                &mut buffer_lender,
+                ctx,
+                serializer,
+            )?;
         }
         Ok(())
     }
 
     fn total_num_tokens(&self) -> u64 {
         self.total_num_tokens
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_postings_cached_term_order() {
+        let terms: &[&[u8]] = &[
+            b"abc\x00z",
+            b"ac",
+            b"abc\x00",
+            b"abc",
+            b"\xff",
+            b"\x00\xff",
+            b"",
+            b"\x00",
+            b"abc\x00a",
+            b"long term with a long prefix",
+            b"longer term with a long prefix",
+        ];
+        let mut expected = Vec::new();
+        let mut offsets = Vec::new();
+        for field in [1, 0, u32::MAX] {
+            let field = Field::from_field_id(field);
+            for path in [u32::MAX, 2, 0] {
+                for &term in terms {
+                    expected.push((field, path, term));
+                    offsets.push(TermOffset::new(
+                        field,
+                        path.into(),
+                        term,
+                        Addr::null_pointer(),
+                    ));
+                }
+            }
+        }
+        expected.sort_unstable();
+        offsets.sort_unstable_by(TermOffset::compare);
+        let actual: Vec<_> = offsets
+            .iter()
+            .map(|offset| (offset.field(), offset.path_id(), offset.term))
+            .collect();
+        assert_eq!(actual, expected);
     }
 }
