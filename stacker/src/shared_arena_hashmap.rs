@@ -165,7 +165,9 @@ impl SharedArenaHashMap {
 
     #[inline]
     fn is_saturated(&self) -> bool {
-        self.table.len() <= self.len * 2
+        // Keep at least one empty bucket even for a table smaller than four buckets.
+        let empty_buckets = (self.table.len() / 4).max(1);
+        self.len >= self.table.len() - empty_buckets
     }
 
     #[inline]
@@ -266,7 +268,9 @@ impl SharedArenaHashMap {
     /// Get a value associated to a key.
     #[inline]
     pub fn get<V>(&self, key: &[u8], memory_arena: &MemoryArena) -> Option<V>
-    where V: Copy + 'static {
+    where
+        V: Copy + 'static,
+    {
         let hash = self.get_hash(key);
         let mut probe = self.probe(hash);
         loop {
@@ -380,6 +384,25 @@ mod tests {
             vanilla_hash_map.insert(key.to_owned(), val);
         }
         assert_eq!(vanilla_hash_map.len(), 2);
+    }
+
+    #[test]
+    fn grows_before_inserting_past_three_quarters_load() {
+        let mut arena = MemoryArena::default();
+        let mut map = SharedArenaHashMap::with_capacity(8);
+        for key in 0u32..6 {
+            map.mutate_or_create(&key.to_le_bytes(), &mut arena, |value: Option<u32>| {
+                assert_eq!(value, None);
+                key
+            });
+        }
+        assert_eq!(map.table.len(), 8);
+        assert_eq!(map.get::<u32>(&6u32.to_le_bytes(), &arena), None);
+        map.mutate_or_create(&6u32.to_le_bytes(), &mut arena, |_: Option<u32>| 6);
+        assert_eq!(map.table.len(), 16);
+        for key in 0u32..7 {
+            assert_eq!(map.get::<u32>(&key.to_le_bytes(), &arena), Some(key));
+        }
     }
 
     #[test]
